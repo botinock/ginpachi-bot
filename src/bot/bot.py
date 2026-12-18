@@ -4,7 +4,9 @@ import asyncio
 import html
 import logging
 from os import getenv
-from typing import TYPE_CHECKING, Any
+from typing import Any
+
+import aiohttp
 
 from bot.anti_flood import AntiFloodLimiter
 from bot.chat_processor import ChatProcessor
@@ -14,14 +16,12 @@ from bot.image_provider import ImageProvider
 from bot.message_processor import MessageProcessor
 from bot.telegram import TelegramClient, TelegramMessage, parse_command
 from bot.user_processor import UserProcessor
-
-if TYPE_CHECKING:
-    from google.cloud.firestore import AsyncClient as FirestoreAsyncClient
-    from google.genai.client import AsyncClient as GenAIAsyncClient
-
-    from db.chat_repository import ChatRepository
-    from db.models import Chat, User
-    from db.user_repository import UserRepository
+from db.chat_repository import ChatRepository
+from db.client import FirestoreRestClient, create_firestore_client
+from db.models import Chat, User, UserRole
+from db.user_repository import UserRepository
+from gcp_auth import GCPTokenProvider
+from llm.answer import GeminiAPIError, GeminiRestClient, write_answer
 
 logger = logging.getLogger(__name__)
 
@@ -40,36 +40,45 @@ tg = TelegramClient(token=BOT_TOKEN)
 anti_flood = AntiFloodLimiter(rate_limit=5.0)
 image_provider = ImageProvider()
 
-_llm_client: GenAIAsyncClient | None = None
-_db_client: FirestoreAsyncClient | None = None
+_gcp_session: aiohttp.ClientSession | None = None
+_token_provider: GCPTokenProvider | None = None
+_llm_client: GeminiRestClient | None = None
+_db_client: FirestoreRestClient | None = None
 _user_repository: UserRepository | None = None
 _chat_repository: ChatRepository | None = None
 
 
-def get_llm_client() -> GenAIAsyncClient:
-    """Lazily import google.genai and initialize the async client on first LLM call."""
+def _get_gcp_session() -> aiohttp.ClientSession:
+    global _gcp_session
+    if _gcp_session is None or _gcp_session.closed:
+        _gcp_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+    return _gcp_session
+
+
+def _get_token_provider() -> GCPTokenProvider:
+    global _token_provider
+    if _token_provider is None:
+        _token_provider = GCPTokenProvider(_get_gcp_session)
+    return _token_provider
+
+
+def get_llm_client() -> GeminiRestClient:
     global _llm_client
     if _llm_client is None:
-        from google import genai
-
-        _llm_client = genai.Client().aio
+        _llm_client = GeminiRestClient(_get_token_provider(), _get_gcp_session)
     return _llm_client
 
 
-def _get_db_client() -> FirestoreAsyncClient:
+def _get_db_client() -> FirestoreRestClient:
     global _db_client
     if _db_client is None:
-        from db.client import get_db_client
-
-        _db_client = get_db_client()
+        _db_client = create_firestore_client(_get_token_provider(), _get_gcp_session)
     return _db_client
 
 
 def get_user_repository() -> UserRepository:
     global _user_repository
     if _user_repository is None:
-        from db.user_repository import UserRepository
-
         _user_repository = UserRepository(_get_db_client())
     return _user_repository
 
@@ -77,23 +86,22 @@ def get_user_repository() -> UserRepository:
 def get_chat_repository() -> ChatRepository:
     global _chat_repository
     if _chat_repository is None:
-        from db.chat_repository import ChatRepository
-
         _chat_repository = ChatRepository(_get_db_client())
     return _chat_repository
 
 
 async def close_resources() -> None:
-    global _llm_client, _db_client, _user_repository, _chat_repository
+    global _gcp_session, _token_provider, _llm_client, _db_client
+    global _user_repository, _chat_repository
     await asyncio.gather(tg.close(), image_provider.close())
-    if _llm_client is not None:
-        await _llm_client.aclose()
-        _llm_client = None
-    if _db_client is not None:
-        _db_client.close()
-        _db_client = None
-        _user_repository = None
-        _chat_repository = None
+    if _gcp_session is not None and not _gcp_session.closed:
+        await _gcp_session.close()
+    _gcp_session = None
+    _token_provider = None
+    _llm_client = None
+    _db_client = None
+    _user_repository = None
+    _chat_repository = None
 
 
 def _format_chat_label(chat: Chat) -> str:
@@ -173,8 +181,6 @@ async def update_chat(message: TelegramMessage) -> None:
 
 
 async def _explain_word(text: str) -> tuple[str, bool]:
-    from llm.answer import write_answer
-
     return await write_answer(get_llm_client(), text)
 
 
@@ -204,15 +210,13 @@ async def command_explain_handler(message: TelegramMessage, command_args: str | 
         await _reply(message, "Введи слово, яке треба пояснити.")
         return
 
-    from google.genai.errors import APIError
-
     try:
         answer, should_search_image = await _explain_word(text)
-    except APIError as e:
+    except GeminiAPIError as e:
         logger.exception("Gemini API error for word '%s': code=%s", text, e.code)
         if e.code in (402, 429):
             await _reply(message, "Вибач, зараз сервіс тимчасово недоступний. Спробуй пізніше.")
-            await _notify_admin(f"Gemini API error ({e.code}): {e.message or e}")
+            await _notify_admin(f"Gemini API error ({e.code}): {e.message}")
         else:
             await _reply(message, "Не вдалося пояснити слово. Спробуй ще раз трохи пізніше.")
         return
@@ -305,8 +309,6 @@ async def command_top_chats_handler(message: TelegramMessage) -> None:
 
 
 async def command_set_role_handler(message: TelegramMessage, command_args: str | None) -> None:
-    from db.models import UserRole
-
     role_arg = command_args.strip() if command_args else ""
     try:
         role = UserRole(role_arg)

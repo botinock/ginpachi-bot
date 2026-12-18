@@ -5,10 +5,10 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from google.genai.errors import ClientError
 
 from bot.telegram import TelegramChat, TelegramMessage, TelegramUser
 from db.models import User
+from llm.answer import GeminiAPIError
 
 
 @pytest.fixture
@@ -39,10 +39,11 @@ def _make_message(text: str = "/word 猫", user_id: int = 42) -> TelegramMessage
     )
 
 
-def test_import_main_does_not_initialize_heavy_clients(
+def test_import_main_does_not_initialize_sessions(
     loaded_bot_modules: tuple[ModuleType, ModuleType],
 ) -> None:
     bot_mod, _ = loaded_bot_modules
+    assert bot_mod._gcp_session is None
     assert bot_mod._llm_client is None
     assert bot_mod._db_client is None
 
@@ -88,7 +89,7 @@ async def test_explain_handler_handles_402_and_notifies_admin(
     monkeypatch.setattr(
         bot_mod,
         "_explain_word",
-        AsyncMock(side_effect=ClientError(402, {"error": {"code": 402, "message": "depleted"}})),
+        AsyncMock(side_effect=GeminiAPIError(402, "depleted")),
     )
     send_msg = AsyncMock(return_value={"message_id": 99})
     monkeypatch.setattr(bot_mod.tg, "send_message", send_msg)

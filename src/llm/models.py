@@ -1,6 +1,7 @@
-from pydantic import BaseModel
+from dataclasses import dataclass
 
 
-class WordResponse(BaseModel):
+@dataclass(slots=True)
+class WordResponse:
     answer: str
     should_search_image: bool
