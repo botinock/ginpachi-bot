@@ -1,6 +1,6 @@
 # ginpachi-bot
 
-Telegram-бот для пояснення японських слів українською (система Коваленка) на базі Gemini API, `aiogram` та Firestore. Працює у webhook-режимі на Google Cloud Run.
+Telegram-бот для пояснення японських слів українською (система Коваленка) на базі Gemini (Vertex AI), чистого `aiohttp` та Firestore. Працює у webhook-режимі на Google Cloud Run.
 
 ## Команди
 

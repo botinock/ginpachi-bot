@@ -1,6 +1,11 @@
-from aiogram.types import Message
+from __future__ import annotations
 
-from db.models import User, UserRole
+from typing import TYPE_CHECKING
+
+from bot.telegram import TelegramMessage
+
+if TYPE_CHECKING:
+    from db.models import User
 
 
 class UserProcessor:
@@ -19,13 +24,15 @@ class UserProcessor:
         return True, None
 
     @staticmethod
-    def get_user_id_from_message(message: Message) -> int | None:
+    def get_user_id_from_message(message: TelegramMessage) -> int | None:
         return message.from_user.id if message.from_user else None
 
     @staticmethod
-    def create_user_from_message(message: Message) -> User:
+    def create_user_from_message(message: TelegramMessage) -> User:
         if message.from_user is None:
             raise ValueError("Cannot create user from message without sender")
+        from db.models import User, UserRole
+
         return User(
             user_id=message.from_user.id,
             username=message.from_user.username,
@@ -33,11 +40,11 @@ class UserProcessor:
         )
 
     @staticmethod
-    def get_username_from_message(message: Message) -> str | None:
+    def get_username_from_message(message: TelegramMessage) -> str | None:
         return message.from_user.username if message.from_user else None
 
     @staticmethod
-    def update_user_username(user: User, message: Message) -> User:
+    def update_user_username(user: User, message: TelegramMessage) -> User:
         user.username = message.from_user.username if message.from_user else None
         return user
 

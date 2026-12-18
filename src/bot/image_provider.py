@@ -3,13 +3,13 @@ import logging
 import os
 
 import aiohttp
-from aiogram.types import InputMediaPhoto, URLInputFile
 
 logger = logging.getLogger(__name__)
 
 IMAGE_API_KEY = os.getenv("IMAGE_API_KEY")
 IMAGE_CX = os.getenv("IMAGE_CX")
 
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -69,9 +69,27 @@ class ImageProvider:
             logger.exception("Unexpected error fetching image for '%s'", word)
             return None
 
-    async def create_input_media_photo(self, image_url: str, caption: str) -> InputMediaPhoto:
-        media = URLInputFile(
-            image_url,
-            headers={"User-Agent": _USER_AGENT},
-        )
-        return InputMediaPhoto(media=media, caption=caption)
+    async def download_image(self, image_url: str) -> tuple[bytes, str] | None:
+        try:
+            session = self._get_session()
+            async with session.get(image_url, headers={"User-Agent": _USER_AGENT}) as response:
+                response.raise_for_status()
+                content_type = response.headers.get("Content-Type", "image/jpeg").split(";", 1)[0]
+                data = await response.content.read(_MAX_IMAGE_BYTES + 1)
+                if not data or len(data) > _MAX_IMAGE_BYTES:
+                    logger.warning(
+                        "Skipping image '%s': invalid size (%d bytes)", image_url, len(data)
+                    )
+                    return None
+                return data, content_type
+        except aiohttp.ClientError as e:
+            logger.warning("Failed to download image '%s': %s", image_url, e)
+            return None
+        except TimeoutError:
+            logger.warning("Timeout downloading image '%s'", image_url)
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Unexpected error downloading image '%s'", image_url)
+            return None

@@ -4,28 +4,23 @@ import asyncio
 import html
 import logging
 from os import getenv
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from aiogram import Bot, Router
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import BotCommand, BotCommandScopeDefault, Message
-
-from bot.anti_flood import AntiFloodMiddleware
+from bot.anti_flood import AntiFloodLimiter
 from bot.chat_processor import ChatProcessor
-from bot.filters import IsAdmin
+from bot.filters import is_admin
 from bot.help import help_message, start_message
 from bot.image_provider import ImageProvider
 from bot.message_processor import MessageProcessor
+from bot.telegram import TelegramClient, TelegramMessage, parse_command
 from bot.user_processor import UserProcessor
-from db.models import Chat, User, UserRole
 
 if TYPE_CHECKING:
     from google.cloud.firestore import AsyncClient as FirestoreAsyncClient
     from google.genai.client import AsyncClient as GenAIAsyncClient
 
     from db.chat_repository import ChatRepository
+    from db.models import Chat, User
     from db.user_repository import UserRepository
 
 logger = logging.getLogger(__name__)
@@ -41,9 +36,8 @@ WEBHOOK_SECRET_TOKEN = getenv("WEBHOOK_SECRET_TOKEN")
 
 TELEGRAM_CAPTION_LIMIT = 1024
 
-bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-router = Router()
-router.message.middleware(AntiFloodMiddleware(rate_limit=5.0))
+tg = TelegramClient(token=BOT_TOKEN)
+anti_flood = AntiFloodLimiter(rate_limit=5.0)
 image_provider = ImageProvider()
 
 _llm_client: GenAIAsyncClient | None = None
@@ -91,7 +85,7 @@ def get_chat_repository() -> ChatRepository:
 
 async def close_resources() -> None:
     global _llm_client, _db_client, _user_repository, _chat_repository
-    await image_provider.close()
+    await asyncio.gather(tg.close(), image_provider.close())
     if _llm_client is not None:
         await _llm_client.aclose()
         _llm_client = None
@@ -108,16 +102,28 @@ def _format_chat_label(chat: Chat) -> str:
     return chat.chat_name or str(chat.chat_id)
 
 
+async def _reply(message: TelegramMessage, text: str) -> dict[str, Any]:
+    return await tg.send_message(
+        message.chat.id,
+        text,
+        reply_to_message_id=message.message_id,
+    )
+
+
+async def _answer(message: TelegramMessage, text: str) -> dict[str, Any]:
+    return await tg.send_message(message.chat.id, text)
+
+
 async def _notify_admin(text: str) -> None:
     if not ADMIN_ID:
         return
     try:
-        await bot.send_message(ADMIN_ID, html.escape(text))
+        await tg.send_message(ADMIN_ID, html.escape(text))
     except Exception:
         logger.exception("Failed to send notification to admin")
 
 
-async def update_user(message: Message) -> User | None:
+async def update_user(message: TelegramMessage) -> User | None:
     user_id = UserProcessor.get_user_id_from_message(message)
     if user_id is None:
         return None
@@ -140,13 +146,13 @@ async def update_user(message: Message) -> User | None:
     can_make_request, error_message = UserProcessor.can_user_make_request(user)
     if not can_make_request:
         if error_message:
-            await message.reply(error_message)
+            await _reply(message, error_message)
         return None
 
     return user
 
 
-async def update_chat(message: Message) -> None:
+async def update_chat(message: TelegramMessage) -> None:
     chat_id = ChatProcessor.get_chat_id_from_message(message)
     if chat_id is None:
         return
@@ -172,33 +178,30 @@ async def _explain_word(text: str) -> tuple[str, bool]:
     return await write_answer(get_llm_client(), text)
 
 
-@router.message(CommandStart())
-async def command_start_handler(message: Message) -> None:
+async def command_start_handler(message: TelegramMessage) -> None:
     await asyncio.gather(
-        message.answer(start_message()),
+        _answer(message, start_message()),
         update_user(message),
         update_chat(message),
     )
 
 
-@router.message(Command("help"))
-async def command_help_handler(message: Message) -> None:
+async def command_help_handler(message: TelegramMessage) -> None:
     await asyncio.gather(
-        message.answer(help_message()),
+        _answer(message, help_message()),
         update_user(message),
         update_chat(message),
     )
 
 
-@router.message(Command("word", "ex"))
-async def command_explain_handler(message: Message, command: CommandObject) -> None:
+async def command_explain_handler(message: TelegramMessage, command_args: str | None) -> None:
     user, _ = await asyncio.gather(update_user(message), update_chat(message))
     if not user:
         return
 
-    text = MessageProcessor.process_message(message, command)
+    text = MessageProcessor.process_message(message, command_args)
     if not text:
-        await message.reply("Введи слово, яке треба пояснити.")
+        await _reply(message, "Введи слово, яке треба пояснити.")
         return
 
     from google.genai.errors import APIError
@@ -208,67 +211,77 @@ async def command_explain_handler(message: Message, command: CommandObject) -> N
     except APIError as e:
         logger.exception("Gemini API error for word '%s': code=%s", text, e.code)
         if e.code in (402, 429):
-            await message.reply("Вибач, зараз сервіс тимчасово недоступний. Спробуй пізніше.")
+            await _reply(message, "Вибач, зараз сервіс тимчасово недоступний. Спробуй пізніше.")
             await _notify_admin(f"Gemini API error ({e.code}): {e.message or e}")
         else:
-            await message.reply("Не вдалося пояснити слово. Спробуй ще раз трохи пізніше.")
+            await _reply(message, "Не вдалося пояснити слово. Спробуй ще раз трохи пізніше.")
         return
     except Exception:
         logger.exception("Unexpected error while explaining word '%s'", text)
-        await message.reply("Не вдалося пояснити слово. Спробуй ще раз трохи пізніше.")
+        await _reply(message, "Не вдалося пояснити слово. Спробуй ще раз трохи пізніше.")
         return
 
     safe_answer = html.escape(answer)
-    reply_message = await message.reply(safe_answer)
+    reply_result = await _reply(message, safe_answer)
+    reply_message_id = reply_result.get("message_id")
     user_repo = get_user_repository()
 
-    if should_search_image and len(safe_answer) <= TELEGRAM_CAPTION_LIMIT:
+    if (
+        should_search_image
+        and reply_message_id is not None
+        and len(safe_answer) <= TELEGRAM_CAPTION_LIMIT
+    ):
         image_url, _ = await asyncio.gather(
             image_provider.lookup_image(text),
             user_repo.increment_request_count(user.user_id),
         )
         if image_url:
-            try:
-                media = await image_provider.create_input_media_photo(image_url, safe_answer)
-                await reply_message.edit_media(media=media)
-            except Exception:
-                logger.warning(
-                    "Failed to attach image for word '%s' from url %s",
-                    text,
-                    image_url,
-                    exc_info=True,
-                )
+            downloaded = await image_provider.download_image(image_url)
+            if downloaded is not None:
+                photo_bytes, content_type = downloaded
+                try:
+                    await tg.edit_message_media_photo(
+                        message.chat.id,
+                        int(reply_message_id),
+                        photo_bytes,
+                        safe_answer,
+                        content_type=content_type,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to attach image for word '%s' from url %s",
+                        text,
+                        image_url,
+                        exc_info=True,
+                    )
     else:
         await user_repo.increment_request_count(user.user_id)
 
 
-@router.message(Command("profile"))
-async def command_profile_handler(message: Message) -> None:
+async def command_profile_handler(message: TelegramMessage) -> None:
     await asyncio.gather(update_user(message), update_chat(message))
     user_id = UserProcessor.get_user_id_from_message(message)
     if user_id is None:
         return
     user = await get_user_repository().get_user(user_id)
     if not user:
-        await message.answer("В тебе ще немає профілю.")
+        await _answer(message, "В тебе ще немає профілю.")
         return
 
     profile_text = UserProcessor.get_user_profile_text(user)
-    await message.answer(html.escape(profile_text))
+    await _answer(message, html.escape(profile_text))
 
 
-@router.message(Command("top_users"), IsAdmin())
-async def command_top_requests_handler(message: Message) -> None:
+async def command_top_requests_handler(message: TelegramMessage) -> None:
     top_users = await get_user_repository().list_top_users_by_requests(limit=10)
     response_lines = ["Топ користувачів за загальною кількістю запитів:"]
     for idx, user in enumerate(top_users, start=1):
         username_display = f"@{user.username}" if user.username else f"User ID: {user.user_id}"
         response_lines.append(f"{idx}. {username_display}: {user.total_requests_lifetime}")
-    await message.answer(html.escape("\n".join(response_lines)))
+    await _answer(message, html.escape("\n".join(response_lines)))
 
 
-@router.message(Command("top_users_today"), IsAdmin())
-async def command_top_daily_requests_handler(message: Message) -> None:
+async def command_top_daily_requests_handler(message: TelegramMessage) -> None:
     top_users = await get_user_repository().list_top_users_by_daily_requests(limit=10)
     response_lines = ["Топ користувачів за кількістю запитів сьогодні:"]
     idx = 1
@@ -278,42 +291,40 @@ async def command_top_daily_requests_handler(message: Message) -> None:
         username_display = f"@{user.username}" if user.username else f"User ID: {user.user_id}"
         response_lines.append(f"{idx}. {username_display}: {user.request_count}")
         idx += 1
-    await message.answer(html.escape("\n".join(response_lines)))
+    await _answer(message, html.escape("\n".join(response_lines)))
 
 
-@router.message(Command("top_chats"), IsAdmin())
-async def command_top_chats_handler(message: Message) -> None:
+async def command_top_chats_handler(message: TelegramMessage) -> None:
     top_chats = await get_chat_repository().list_top_chats_by_messages(limit=10)
     response_lines = ["Топ чатів за кількістю повідомлень:"]
     for idx, chat in enumerate(top_chats, start=1):
         response_lines.append(
             f"{idx}. {_format_chat_label(chat)}, {chat.chat_id}: {chat.message_count}"
         )
-    await message.answer(html.escape("\n".join(response_lines)))
+    await _answer(message, html.escape("\n".join(response_lines)))
 
 
-@router.message(Command("set_role"), IsAdmin())
-async def command_set_role_handler(message: Message, command: CommandObject) -> None:
-    role_arg = command.args.strip() if command.args else ""
+async def command_set_role_handler(message: TelegramMessage, command_args: str | None) -> None:
+    from db.models import UserRole
+
+    role_arg = command_args.strip() if command_args else ""
     try:
         role = UserRole(role_arg)
     except ValueError:
         available = ", ".join(r.value for r in UserRole)
-        await message.reply(f"Невідома роль. Доступні ролі: {available}")
+        await _reply(message, f"Невідома роль. Доступні ролі: {available}")
         return
     if not message.reply_to_message or message.reply_to_message.from_user is None:
-        await message.reply("Щоб встановити роль, відповідай на повідомлення користувача.")
+        await _reply(message, "Щоб встановити роль, відповідай на повідомлення користувача.")
         return
     target_user_id = message.reply_to_message.from_user.id
     await get_user_repository().set_role(target_user_id, role)
-    await message.answer("Зроблено.")
+    await _answer(message, "Зроблено.")
 
 
-@router.message(Command("send_mail"), IsAdmin())
-async def command_send_mail_handler(message: Message, command: CommandObject) -> None:
-    mail_text = command.args
-    if not mail_text:
-        await message.reply("Введи текст розсилки.")
+async def command_send_mail_handler(message: TelegramMessage, command_args: str | None) -> None:
+    if not command_args:
+        await _reply(message, "Введи текст розсилки.")
         return
 
     error_user_list: list[User] = []
@@ -322,14 +333,14 @@ async def command_send_mail_handler(message: Message, command: CommandObject) ->
     users = await get_user_repository().list_top_users_by_requests(limit=1000)
     for user in users:
         try:
-            await bot.send_message(user.user_id, mail_text)
+            await tg.send_message(user.user_id, command_args)
         except Exception:
             error_user_list.append(user)
 
     chats = await get_chat_repository().list_chats(limit=1000)
     for chat in chats:
         try:
-            await bot.send_message(chat.chat_id, mail_text)
+            await tg.send_message(chat.chat_id, command_args)
         except Exception:
             error_chat_list.append(chat)
 
@@ -343,30 +354,87 @@ async def command_send_mail_handler(message: Message, command: CommandObject) ->
         for chat in error_chat_list:
             error_lines.append(f"- {_format_chat_label(chat)}, {chat.chat_id}")
         await _notify_admin("\n".join(error_lines))
-    await message.answer("Розсилка завершена.")
+    await _answer(message, "Розсилка завершена.")
 
 
-@router.message(Command("setup"), IsAdmin())
-async def command_setup_handler(message: Message) -> None:
-    commands_ok, webhook_ok = await asyncio.gather(set_commands(bot), configure_webhook(bot))
-    await message.answer(f"Setup complete: commands={commands_ok}, webhook={webhook_ok}")
+async def command_setup_handler(message: TelegramMessage) -> None:
+    commands_ok, webhook_ok = await asyncio.gather(set_commands(), configure_webhook())
+    await _answer(message, f"Setup complete: commands={commands_ok}, webhook={webhook_ok}")
 
 
-async def set_commands(bot_instance: Bot) -> bool:
+async def set_commands() -> bool:
     commands = [
-        BotCommand(command="help", description="Викликати підказку"),
-        BotCommand(command="word", description="Пояснити японське слово українською"),
-        BotCommand(command="profile", description="Твій профіль"),
+        {"command": "help", "description": "Викликати підказку"},
+        {"command": "word", "description": "Пояснити японське слово українською"},
+        {"command": "profile", "description": "Твій профіль"},
     ]
-    return await bot_instance.set_my_commands(commands, BotCommandScopeDefault())
+    return await tg.set_my_commands(commands)
 
 
-async def configure_webhook(bot_instance: Bot) -> bool:
+async def configure_webhook() -> bool:
     if not BASE_URL or not WEBHOOK_PATH:
         logger.warning("BASE_URL or WEBHOOK_PATH is not set; skipping webhook registration")
         return False
-    return await bot_instance.set_webhook(
+    return await tg.set_webhook(
         f"{BASE_URL}{WEBHOOK_PATH}",
         secret_token=WEBHOOK_SECRET_TOKEN,
         allowed_updates=["message"],
     )
+
+
+_PUBLIC_COMMANDS = {"start", "help", "word", "ex", "profile"}
+_ADMIN_COMMANDS = {
+    "setup",
+    "top_users",
+    "top_users_today",
+    "top_chats",
+    "set_role",
+    "send_mail",
+}
+
+
+async def handle_update(update: dict[str, Any]) -> bool:
+    """Process a single Telegram Update payload. Returns True if a command was handled."""
+    raw_message = update.get("message")
+    if not isinstance(raw_message, dict):
+        return False
+
+    message = TelegramMessage.from_dict(raw_message)
+    parsed = parse_command(message.text)
+    if parsed is None:
+        return False
+
+    command, args = parsed
+    if command not in _PUBLIC_COMMANDS and command not in _ADMIN_COMMANDS:
+        return False
+
+    if message.from_user is not None and anti_flood.is_limited(message.from_user.id):
+        await _answer(message, "Зачекай")
+        return True
+
+    if command in _ADMIN_COMMANDS:
+        if not is_admin(message):
+            return False
+        if command == "setup":
+            await command_setup_handler(message)
+        elif command == "top_users":
+            await command_top_requests_handler(message)
+        elif command == "top_users_today":
+            await command_top_daily_requests_handler(message)
+        elif command == "top_chats":
+            await command_top_chats_handler(message)
+        elif command == "set_role":
+            await command_set_role_handler(message, args)
+        elif command == "send_mail":
+            await command_send_mail_handler(message, args)
+        return True
+
+    if command == "start":
+        await command_start_handler(message)
+    elif command == "help":
+        await command_help_handler(message)
+    elif command in ("word", "ex"):
+        await command_explain_handler(message, args)
+    elif command == "profile":
+        await command_profile_handler(message)
+    return True

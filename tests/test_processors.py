@@ -1,41 +1,57 @@
-from types import SimpleNamespace
-from typing import Any, cast
-
-from aiogram.filters import CommandObject
-from aiogram.types import Message
+from datetime import UTC, datetime
 
 from bot.chat_processor import ChatProcessor
 from bot.message_processor import MessageProcessor
+from bot.telegram import TelegramChat, TelegramMessage, TelegramUser, parse_command
 from bot.user_processor import UserProcessor
 from db.models import User
 
 
-def _msg(**kwargs: Any) -> Message:
-    defaults: dict[str, Any] = {
-        "from_user": SimpleNamespace(id=123, username="kirirou"),
-        "chat": SimpleNamespace(id=-100, type="supergroup", title="JP Chat", username="jpchat"),
-        "quote": None,
-        "reply_to_message": None,
-    }
-    defaults.update(kwargs)
-    return cast(Message, SimpleNamespace(**defaults))
+def _msg(
+    *,
+    chat_type: str = "supergroup",
+    quote_text: str | None = None,
+    reply_text: str | None = None,
+) -> TelegramMessage:
+    reply_msg = (
+        TelegramMessage(
+            message_id=1,
+            chat=TelegramChat(id=-100, type=chat_type),
+            date=datetime.now(UTC),
+            text=reply_text,
+        )
+        if reply_text is not None
+        else None
+    )
+    return TelegramMessage(
+        message_id=2,
+        chat=TelegramChat(id=-100, type=chat_type, title="JP Chat", username="jpchat"),
+        date=datetime.now(UTC),
+        from_user=TelegramUser(id=123, username="kirirou"),
+        quote_text=quote_text,
+        reply_to_message=reply_msg,
+    )
+
+
+def test_parse_command() -> None:
+    assert parse_command("/word 猫") == ("word", "猫")
+    assert parse_command("/WORD@ginpachi_bot  猫 ") == ("word", "猫 ")
+    assert parse_command("/help") == ("help", None)
+    assert parse_command("/send_mail line1\nline2") == ("send_mail", "line1\nline2")
+    assert parse_command("hello") is None
+    assert parse_command("/") is None
+    assert parse_command(None) is None
 
 
 def test_message_processor_priority_and_strip() -> None:
-    cmd_with_arg = CommandObject(prefix="/", command="word", args="  猫  ")
-    msg = _msg(
-        quote=SimpleNamespace(text="犬"),
-        reply_to_message=SimpleNamespace(text="鳥"),
-    )
-    assert MessageProcessor.process_message(msg, cmd_with_arg) == "猫"
+    msg = _msg(quote_text="犬", reply_text="鳥")
+    assert MessageProcessor.process_message(msg, "  猫  ") == "猫"
+    assert MessageProcessor.process_message(msg, None) == "犬"
 
-    cmd_empty = CommandObject(prefix="/", command="word", args=None)
-    assert MessageProcessor.process_message(msg, cmd_empty) == "犬"
+    msg_reply_only = _msg(reply_text=" 桜 ")
+    assert MessageProcessor.process_message(msg_reply_only, None) == "桜"
 
-    msg_reply_only = _msg(reply_to_message=SimpleNamespace(text=" 桜 "))
-    assert MessageProcessor.process_message(msg_reply_only, cmd_empty) == "桜"
-
-    assert MessageProcessor.process_message(_msg(), cmd_empty) is None
+    assert MessageProcessor.process_message(_msg(), None) is None
 
 
 def test_user_processor_limits_and_username_requirement() -> None:
@@ -54,8 +70,8 @@ def test_user_processor_limits_and_username_requirement() -> None:
 
 
 def test_chat_processor_ignores_private_chats() -> None:
-    private_msg = _msg(chat=SimpleNamespace(id=123, type="private", title=None, username="u"))
+    private_msg = _msg(chat_type="private")
     assert ChatProcessor.get_chat_id_from_message(private_msg) is None
 
-    group_msg = _msg()
+    group_msg = _msg(chat_type="supergroup")
     assert ChatProcessor.get_chat_id_from_message(group_msg) == -100

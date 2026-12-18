@@ -1,11 +1,10 @@
 [project]
 name = "ginpachi-bot"
-version = "1.4.0"
+version = "1.5.0"
 description = "Telegram bot that explains Japanese words in Ukrainian using Gemini"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "aiogram>=3.34.0",
     "aiohttp>=3.14.5",
     "google-cloud-firestore>=2.34.3",
     "google-genai>=3.12.0",
