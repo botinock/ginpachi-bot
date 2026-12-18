@@ -6,7 +6,7 @@ GENERATION_CONFIG = types.GenerateContentConfig(
     # Обмеження довжини виводу, щоб запобігти 'Chain-of-Thought' та зайвому тексту
     max_output_tokens=500,
     thinking_config=types.ThinkingConfig(
-            # thinking_level=types.ThinkingLevel.LOW,
-            thinkingBudget=0
-        )
+        # thinking_level=types.ThinkingLevel.LOW,
+        thinking_budget=0
+    ),
 )

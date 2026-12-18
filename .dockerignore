@@ -1,0 +1,13 @@
+.git
+.gitignore
+.venv
+.ruff_cache
+.env
+.env.*
+__pycache__
+*.pyc
+*.pyo
+*.ipynb
+run.sh
+README.md
+LICENSE

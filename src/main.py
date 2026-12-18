@@ -1,66 +1,75 @@
 import logging
-from os import getenv
 import sys
-from aiogram import Bot, Dispatcher
-from aiohttp import web
-from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from os import getenv
 
-from bot.bot import router, bot, set_commands
+from aiogram import Bot, Dispatcher
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from aiohttp import web
+
+from bot.bot import bot as telegram_bot
+from bot.bot import configure_webhook, image_provider, router, set_commands
+
+logger = logging.getLogger(__name__)
 
 ADMIN_ID = getenv("ADMIN_ID")
-BOT_TOKEN = getenv("BOT_TOKEN")
-HOST = getenv("HOST")
-PORT = int(getenv("PORT"))
-WEBHOOK_PATH = getenv("WEBHOOK_PATH")
-BASE_URL = getenv("BASE_URL")
+HOST = getenv("HOST", "0.0.0.0")
+PORT = int(getenv("PORT", "8080"))
+WEBHOOK_PATH = getenv("WEBHOOK_PATH", "/webhook")
 WEBHOOK_SECRET_TOKEN = getenv("WEBHOOK_SECRET_TOKEN")
+SET_WEBHOOK_ON_STARTUP = getenv("SET_WEBHOOK_ON_STARTUP", "false").lower() in {
+    "1",
+    "true",
+    "yes",
+}
+NOTIFY_ADMIN_ON_LIFECYCLE = getenv("NOTIFY_ADMIN_ON_LIFECYCLE", "false").lower() in {
+    "1",
+    "true",
+    "yes",
+}
 
 
 async def on_startup(bot: Bot) -> None:
-    if ADMIN_ID:
+    if SET_WEBHOOK_ON_STARTUP:
+        commands_ok = await set_commands(bot)
+        webhook_ok = await configure_webhook(bot)
+        logger.info("Startup registration: commands=%s, webhook=%s", commands_ok, webhook_ok)
+
+    if NOTIFY_ADMIN_ON_LIFECYCLE and ADMIN_ID:
         await bot.send_message(ADMIN_ID, "Bot started!")
-    set_success = await set_commands(bot)
-    await bot.send_message(ADMIN_ID, f"Starting commands success: {set_success}")
-    await bot.set_webhook(
-        f"{BASE_URL}{WEBHOOK_PATH}", secret_token=WEBHOOK_SECRET_TOKEN
-    )
 
 
 async def on_shutdown(bot: Bot) -> None:
-    if ADMIN_ID:
+    await image_provider.close()
+    if NOTIFY_ADMIN_ON_LIFECYCLE and ADMIN_ID:
         await bot.send_message(ADMIN_ID, "Bot stopped!")
-    # await bot.delete_webhook(drop_pending_updates=True)
-    # await bot.session.close()
+
+
+async def healthz(_request: web.Request) -> web.Response:
+    return web.Response(text="ok")
 
 
 def main() -> None:
-    # Dispatcher is a root router
     dp = Dispatcher()
-    # ... and all other routers should be attached to Dispatcher
     dp.include_router(router)
 
-    # Register startup hook to initialize webhook
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
 
-    # Create aiohttp.web.Application instance
     app = web.Application()
+    app.router.add_get("/healthz", healthz)
 
-    # Create an instance of request handler,
-    # aiogram has few implementations for different cases of usage
-    # In this example we use SimpleRequestHandler which is designed to handle simple cases
+    # handle_in_background=False is required on serverless Cloud Run so CPU stays
+    # allocated until the update finishes instead of throttling right after HTTP 200.
     webhook_requests_handler = SimpleRequestHandler(
         dispatcher=dp,
-        bot=bot,
+        bot=telegram_bot,
+        handle_in_background=False,
         secret_token=WEBHOOK_SECRET_TOKEN,
     )
-    # Register webhook handler on application
     webhook_requests_handler.register(app, path=WEBHOOK_PATH)
 
-    # Mount dispatcher startup and shutdown hooks to aiohttp application
-    setup_application(app, dp, bot=bot)
+    setup_application(app, dp, bot=telegram_bot)
 
-    # And finally start webserver
     web.run_app(app, host=HOST, port=PORT)
 
 

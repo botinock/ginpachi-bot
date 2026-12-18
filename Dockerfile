@@ -1,23 +1,30 @@
-# Minimal Dockerfile using Python 3.13 slim
-FROM python:3.13-slim
+# Multi-stage build using uv for fast, deterministic builds and precompiled bytecode
+FROM python:3.13-slim AS builder
 
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
+
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=0
 
 WORKDIR /app
 
-COPY requirements.in .
-# Install minimal build tools (only while installing dependencies), then remove them
-RUN apt-get update \
-	&& apt-get install -y --no-install-recommends build-essential gcc \
-	&& pip install --upgrade pip setuptools wheel \
-	&& pip install -r requirements.in \
-	&& apt-get remove -y build-essential gcc \
-	&& apt-get autoremove -y \
-	&& rm -rf /var/lib/apt/lists/*
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
 
-# Copy project files
-COPY . .
+COPY src ./src
+RUN /app/.venv/bin/python -m compileall -q /app/src
 
-# Default command to run the bot. Adjust if you use a different entrypoint.
+
+FROM python:3.13-slim AS runtime
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/src \
+    PATH="/app/.venv/bin:$PATH"
+
+WORKDIR /app
+
+COPY --from=builder /app/.venv /app/.venv
+COPY --from=builder /app/src /app/src
+
 CMD ["python", "src/main.py"]

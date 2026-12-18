@@ -1,31 +1,31 @@
-from aiogram import BaseMiddleware
-from aiogram.types import TelegramObject, Message
-from typing import Callable, Dict, Any, Awaitable
 import time
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from aiogram import BaseMiddleware
+from aiogram.types import Message, TelegramObject
+
 
 class AntiFloodMiddleware(BaseMiddleware):
     def __init__(self, rate_limit: float = 1.0):
-        self.rate_limit = rate_limit  # Time in seconds between requests
-        self.users_last_request = {}  # Stores last request time for each user
+        self.rate_limit = rate_limit
+        self.users_last_request: dict[int, float] = {}
 
     async def __call__(
         self,
-        handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
         event: TelegramObject,
-        data: Dict[str, Any]
+        data: dict[str, Any],
     ) -> Any:
-        if isinstance(event, Message):
+        if isinstance(event, Message) and event.from_user is not None:
             user_id = event.from_user.id
             now = time.time()
 
-            if user_id in self.users_last_request:
-                last_request_time = self.users_last_request[user_id]
-                if (now - last_request_time) < self.rate_limit:
-                    # User is sending requests too fast
-                    # await event.answer(f"Please wait {self.rate_limit - (now - last_request_time):.2f} seconds before sending another message.")
-                    await event.answer("Зачекай")
-                    return  # Stop processing the event
-            
+            last_request_time = self.users_last_request.get(user_id)
+            if last_request_time is not None and (now - last_request_time) < self.rate_limit:
+                await event.answer("Зачекай")
+                return None
+
             self.users_last_request[user_id] = now
-        
+
         return await handler(event, data)
