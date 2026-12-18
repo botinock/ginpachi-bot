@@ -63,7 +63,7 @@ func TestLiveIntegrations(t *testing.T) {
 	}
 	t.Logf("FIRESTORE CRUD + ATOMIC INCREMENT OK!")
 
-	// 2. Live Vertex AI REST call
+	// 2. Live Vertex AI SSE streaming + smart image query
 	llmClient := llm.NewClient(llm.Config{
 		UseVertexAI: true,
 		ProjectID:   os.Getenv("GOOGLE_CLOUD_PROJECT"),
@@ -71,21 +71,28 @@ func TestLiveIntegrations(t *testing.T) {
 	}, tokens, hc)
 
 	t0 := time.Now()
-	res, err := llmClient.Explain(ctx, "猫")
+	var ttftMs int64
+	var chunkCount int
+	res, err := llmClient.ExplainStream(ctx, "shinkansen", func(_ string) {
+		chunkCount++
+		if ttftMs == 0 {
+			ttftMs = time.Since(t0).Milliseconds()
+		}
+	})
 	if err != nil {
-		t.Fatalf("Vertex AI Explain failed: %v", err)
+		t.Fatalf("Vertex AI ExplainStream failed: %v", err)
 	}
-	t.Logf("VERTEX AI OK in %dms | should_search_image=%v | answer=%q", time.Since(t0).Milliseconds(), res.ShouldSearchImage, res.Answer)
+	t.Logf("VERTEX AI STREAM OK: TTFT=%dms total=%dms chunks=%d imgQuery=%q\n%s",
+		ttftMs, time.Since(t0).Milliseconds(), chunkCount, res.ImageQuery, res.Answer)
+	if res.ImageQuery == "" {
+		t.Fatalf("expected non-empty ImageQuery for shinkansen")
+	}
 
-	// 3. Live Image lookup + download
+	// 3. Live multi-candidate Image Fetch using LLM-generated query
 	imgProvider := images.NewProvider(os.Getenv("IMAGE_API_KEY"), os.Getenv("IMAGE_CX"), hc)
-	imgURL := imgProvider.Lookup(ctx, "寿司")
-	if imgURL == "" {
-		t.Fatal("Image lookup returned empty URL")
-	}
-	photoBytes, ct, ok := imgProvider.Download(ctx, imgURL)
+	photoBytes, ct, ok := imgProvider.FetchImage(ctx, res.ImageQuery)
 	if !ok || len(photoBytes) < 1000 {
-		t.Fatalf("Image download failed: ok=%v bytes=%d ct=%s", ok, len(photoBytes), ct)
+		t.Fatalf("FetchImage failed for query %q: ok=%v bytes=%d ct=%s", res.ImageQuery, ok, len(photoBytes), ct)
 	}
-	t.Logf("IMAGE LOOKUP+DOWNLOAD OK: %d bytes (%s)", len(photoBytes), ct)
+	t.Logf("SMART IMAGE FETCH OK (%q): %d bytes (%s)", res.ImageQuery, len(photoBytes), ct)
 }

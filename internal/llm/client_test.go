@@ -3,8 +3,10 @@ package llm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -42,28 +44,51 @@ func newTestClient(srv *httptest.Server) *Client {
 	}, staticToken("tok"), hc)
 }
 
-func TestExplainValidStructuredJSON(t *testing.T) {
+func sseChunk(text string) string {
+	escaped := strings.ReplaceAll(text, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+	escaped = strings.ReplaceAll(escaped, "\n", `\n`)
+	return fmt.Sprintf("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"%s\"}]}}]}\n\n", escaped)
+}
+
+func TestExplainStreamHidesImageTagAndParsesQuery(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer tok" {
 			t.Errorf("missing bearer token")
 		}
-		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"is_japanese\":true,\"header\":\"猫 [ねこ] – кіт\",\"explanation\":\"Домашня тварина.\",\"examples\":[\"猫が好きです。 → Я люблю котів.\"],\"should_search_image\":true}"}]}}]}`))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(
+			sseChunk("猫 [ねこ] – кіт\n\nДомашня тварина.") +
+				sseChunk("\n\n[IM") +
+				sseChunk("G: 猫 動物 写真]"),
+		))
 	}))
 	defer srv.Close()
 
-	res, err := newTestClient(srv).Explain(context.Background(), "猫")
+	var partials []string
+	res, err := newTestClient(srv).ExplainStream(context.Background(), "猫", func(p string) {
+		partials = append(partials, p)
+	})
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
-	want := "猫 [ねこ] – кіт\n\nДомашня тварина.\n\n猫が好きです。 → Я люблю котів."
-	if res.Answer != want || !res.ShouldSearchImage {
-		t.Fatalf("unexpected response:\ngot:  %+v\nwant: %q", res, want)
+	for _, p := range partials {
+		if strings.Contains(p, "[IMG") || strings.Contains(p, "[IM") {
+			t.Fatalf("partial leaked image tag: %q", p)
+		}
+	}
+	if res.Answer != "猫 [ねこ] – кіт\n\nДомашня тварина." {
+		t.Fatalf("unexpected answer: %q", res.Answer)
+	}
+	if res.ImageQuery != "猫 動物 写真" {
+		t.Fatalf("unexpected image query: %q", res.ImageQuery)
 	}
 }
 
-func TestExplainNotJapanese(t *testing.T) {
+func TestExplainStreamNotJapanese(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"is_japanese\":false,\"header\":\"\",\"explanation\":\"\",\"examples\":[],\"should_search_image\":true}"}]}}]}`))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(sseChunk("Я пояснюю тільки японські слова.\n[IMG: NONE]")))
 	}))
 	defer srv.Close()
 
@@ -71,23 +96,8 @@ func TestExplainNotJapanese(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
-	if res.Answer != notJapaneseMessage || res.ShouldSearchImage {
+	if res.Answer != notJapaneseMessage || res.ImageQuery != "" {
 		t.Fatalf("unexpected non-japanese response: %+v", res)
-	}
-}
-
-func TestExplainInvalidJSONFallback(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"plain fallback"}]}}]}`))
-	}))
-	defer srv.Close()
-
-	res, err := newTestClient(srv).Explain(context.Background(), "猫")
-	if err != nil {
-		t.Fatalf("unexpected err: %v", err)
-	}
-	if res.Answer != "plain fallback" || res.ShouldSearchImage {
-		t.Fatalf("unexpected fallback: %+v", res)
 	}
 }
 
@@ -118,7 +128,8 @@ func TestExplainRetries503ThenSucceeds(t *testing.T) {
 			_, _ = w.Write([]byte(`{"error":{"code":503,"message":"unavailable"}}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"is_japanese\":true,\"header\":\"桜 [さくら] – сакура\",\"explanation\":\"Вишня.\",\"examples\":[],\"should_search_image\":true}"}]}}]}`))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(sseChunk("桜 [さくら] – сакура\n\nВишня.\n[IMG: 桜 花 写真]")))
 	}))
 	defer srv.Close()
 
@@ -126,7 +137,7 @@ func TestExplainRetries503ThenSucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
-	if res.Answer != "桜 [さくら] – сакура\n\nВишня." || !res.ShouldSearchImage || calls.Load() != 2 {
+	if res.Answer != "桜 [さくら] – сакура\n\nВишня." || res.ImageQuery != "桜 花 写真" || calls.Load() != 2 {
 		t.Fatalf("unexpected result=%+v calls=%d", res, calls.Load())
 	}
 }

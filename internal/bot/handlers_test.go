@@ -29,8 +29,24 @@ type editedPhoto struct {
 type fakeTG struct {
 	mu      sync.Mutex
 	sent    []sentMessage
+	drafts  []string
+	actions []string
 	edited  []editedPhoto
 	setupOK bool
+}
+
+func (f *fakeTG) SendChatAction(_ context.Context, _ int64, action string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.actions = append(f.actions, action)
+	return nil
+}
+
+func (f *fakeTG) SendMessageDraft(_ context.Context, _, _ int64, text string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.drafts = append(f.drafts, text)
+	return nil
 }
 
 func (f *fakeTG) SendMessage(_ context.Context, chatID int64, text string, replyTo int64) (int64, error) {
@@ -115,20 +131,28 @@ func (fakeChats) ListTopChatsByMessages(context.Context, int) ([]firestore.Chat,
 }
 
 type fakeLLM struct {
-	res llm.WordResponse
-	err error
+	chunks []string
+	res    llm.WordResponse
+	err    error
 }
 
-func (f fakeLLM) Explain(context.Context, string) (llm.WordResponse, error) { return f.res, f.err }
+func (f fakeLLM) ExplainStream(_ context.Context, _ string, onPartial func(string)) (llm.WordResponse, error) {
+	if onPartial != nil {
+		for _, ch := range f.chunks {
+			onPartial(ch)
+		}
+	}
+	return f.res, f.err
+}
 
 type fakeImages struct {
-	url   string
-	bytes []byte
-	ct    string
+	gotQuery string
+	bytes    []byte
+	ct       string
 }
 
-func (f fakeImages) Lookup(context.Context, string) string { return f.url }
-func (f fakeImages) Download(context.Context, string) ([]byte, string, bool) {
+func (f *fakeImages) FetchImage(_ context.Context, query string) ([]byte, string, bool) {
+	f.gotQuery = query
 	if len(f.bytes) == 0 {
 		return nil, "", false
 	}
@@ -158,7 +182,7 @@ func TestExplain402RepliesAndNotifiesAdmin(t *testing.T) {
 		Config{AdminID: 999},
 		tg, users, fakeChats{},
 		fakeLLM{err: &llm.APIError{Code: 402, Message: "depleted"}},
-		fakeImages{},
+		&fakeImages{},
 		NewAntiFloodLimiter(0),
 	)
 
@@ -176,24 +200,34 @@ func TestExplain402RepliesAndNotifiesAdmin(t *testing.T) {
 	}
 }
 
-func TestExplainEscapesHTMLAndUploadsImage(t *testing.T) {
+func TestExplainStreamsDraftEscapesHTMLAndUploadsImage(t *testing.T) {
 	tg := &fakeTG{}
 	now := time.Now().UTC()
 	users := &fakeUsers{users: map[int64]firestore.User{
 		42: {UserID: 42, Username: "tester", Role: firestore.RoleUser, CreatedAt: now, UpdatedAt: now},
 	}}
+	imgs := &fakeImages{bytes: []byte("JPG"), ct: "image/jpeg"}
 	svc := NewService(
 		Config{AdminID: 999},
 		tg, users, fakeChats{},
-		fakeLLM{res: llm.WordResponse{Answer: "A < B & C", ShouldSearchImage: true}},
-		fakeImages{url: "https://img/cat.jpg", bytes: []byte("JPG"), ct: "image/jpeg"},
+		fakeLLM{
+			chunks: []string{"A < B"},
+			res:    llm.WordResponse{Answer: "A < B & C", ImageQuery: "猫 動物 写真"},
+		},
+		imgs,
 		NewAntiFloodLimiter(0),
 	)
 
 	svc.HandleUpdate(context.Background(), makeUpdate(42, "/word 猫"))
 
+	if len(tg.drafts) != 1 || tg.drafts[0] != "A < B" {
+		t.Fatalf("expected 1 streamed draft in private chat, got %+v", tg.drafts)
+	}
 	if len(tg.sent) != 1 || tg.sent[0].text != "A &lt; B &amp; C" {
 		t.Fatalf("expected escaped HTML reply, got %+v", tg.sent)
+	}
+	if imgs.gotQuery != "猫 動物 写真" {
+		t.Fatalf("expected LLM image query '猫 動物 写真', got %q", imgs.gotQuery)
 	}
 	if len(tg.edited) != 1 || string(tg.edited[0].photo) != "JPG" || tg.edited[0].caption != "A &lt; B &amp; C" {
 		t.Fatalf("expected photo edit, got %+v", tg.edited)
@@ -203,12 +237,41 @@ func TestExplainEscapesHTMLAndUploadsImage(t *testing.T) {
 	}
 }
 
+func TestGroupChatUsesTypingNotDraft(t *testing.T) {
+	tg := &fakeTG{}
+	now := time.Now().UTC()
+	users := &fakeUsers{users: map[int64]firestore.User{
+		42: {UserID: 42, Username: "tester", Role: firestore.RoleUser, CreatedAt: now, UpdatedAt: now},
+	}}
+	svc := NewService(
+		Config{AdminID: 999},
+		tg, users, fakeChats{},
+		fakeLLM{
+			chunks: []string{"partial"},
+			res:    llm.WordResponse{Answer: "final"},
+		},
+		&fakeImages{},
+		NewAntiFloodLimiter(0),
+	)
+
+	upd := makeUpdate(42, "/word 猫")
+	upd.Message.Chat = telegram.Chat{ID: -1001, Type: "supergroup", Title: "JP"}
+	svc.HandleUpdate(context.Background(), upd)
+
+	if len(tg.drafts) != 0 {
+		t.Fatalf("expected no drafts in group chat, got %+v", tg.drafts)
+	}
+	if len(tg.actions) != 1 || tg.actions[0] != "typing" {
+		t.Fatalf("expected typing action in group chat, got %+v", tg.actions)
+	}
+}
+
 func TestNonAdminBlockedOnSetup(t *testing.T) {
 	tg := &fakeTG{}
 	svc := NewService(
 		Config{AdminID: 999},
 		tg, &fakeUsers{users: map[int64]firestore.User{}}, fakeChats{},
-		fakeLLM{}, fakeImages{}, NewAntiFloodLimiter(0),
+		fakeLLM{}, &fakeImages{}, NewAntiFloodLimiter(0),
 	)
 
 	if svc.HandleUpdate(context.Background(), makeUpdate(42, "/setup")) {

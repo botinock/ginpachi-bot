@@ -16,9 +16,14 @@ import (
 	"github.com/botinock/ginpachi-bot/internal/telegram"
 )
 
-const telegramCaptionLimit = 1024
+const (
+	telegramCaptionLimit = 1024
+	draftThrottle        = 250 * time.Millisecond
+)
 
 type TelegramAPI interface {
+	SendChatAction(ctx context.Context, chatID int64, action string) error
+	SendMessageDraft(ctx context.Context, chatID, draftID int64, text string) error
 	SendMessage(ctx context.Context, chatID int64, text string, replyToMessageID int64) (int64, error)
 	EditMessageMediaPhoto(ctx context.Context, chatID, messageID int64, photoBytes []byte, contentType, caption string) error
 	SetMyCommands(ctx context.Context, commands []telegram.BotCommand) (bool, error)
@@ -46,12 +51,11 @@ type ChatStore interface {
 }
 
 type Explainer interface {
-	Explain(ctx context.Context, word string) (llm.WordResponse, error)
+	ExplainStream(ctx context.Context, word string, onPartial func(text string)) (llm.WordResponse, error)
 }
 
 type ImageFetcher interface {
-	Lookup(ctx context.Context, word string) string
-	Download(ctx context.Context, imageURL string) ([]byte, string, bool)
+	FetchImage(ctx context.Context, query string) ([]byte, string, bool)
 }
 
 type Config struct {
@@ -306,6 +310,13 @@ func (s *Service) handleExplain(ctx context.Context, msg *telegram.Message, args
 	wg.Add(2)
 	go func() { defer wg.Done(); user = s.updateUser(ctx, msg) }()
 	go func() { defer wg.Done(); s.updateChat(ctx, msg) }()
+	if msg.Chat.Type != "private" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = s.tg.SendChatAction(ctx, msg.Chat.ID, "typing")
+		}()
+	}
 	wg.Wait()
 
 	if user == nil {
@@ -318,7 +329,26 @@ func (s *Service) handleExplain(ctx context.Context, msg *telegram.Message, args
 		return
 	}
 
-	res, err := s.llm.Explain(ctx, word)
+	var onPartial func(string)
+	if msg.Chat.Type == "private" {
+		var lastSent string
+		var lastSentAt time.Time
+		onPartial = func(text string) {
+			if text == "" || text == lastSent {
+				return
+			}
+			now := time.Now()
+			if !lastSentAt.IsZero() && now.Sub(lastSentAt) < draftThrottle {
+				return
+			}
+			if err := s.tg.SendMessageDraft(ctx, msg.Chat.ID, msg.MessageID, text); err == nil {
+				lastSent = text
+				lastSentAt = now
+			}
+		}
+	}
+
+	res, err := s.llm.ExplainStream(ctx, word, onPartial)
 	if err != nil {
 		var apiErr *llm.APIError
 		if errors.As(err, &apiErr) {
@@ -336,37 +366,43 @@ func (s *Service) handleExplain(ctx context.Context, msg *telegram.Message, args
 	}
 
 	safeAnswer := html.EscapeString(res.Answer)
-	replyMsgID, err := s.tg.SendMessage(ctx, msg.Chat.ID, safeAnswer, msg.MessageID)
-	if err != nil {
-		log.Printf("Failed sending reply for '%s': %v", word, err)
-		return
-	}
+	wantPhoto := res.ImageQuery != "" && utf8.RuneCountInString(safeAnswer) <= telegramCaptionLimit && s.images != nil
 
-	if res.ShouldSearchImage && replyMsgID != 0 && utf8.RuneCountInString(safeAnswer) <= telegramCaptionLimit && s.images != nil {
-		var imgURL string
-		var postWG sync.WaitGroup
-		postWG.Add(2)
-		go func() { defer wgDone(&postWG); imgURL = s.images.Lookup(ctx, word) }()
-		go func() {
-			defer wgDone(&postWG)
-			if err := s.users.IncrementRequestCount(ctx, user.UserID, 1); err != nil {
-				log.Printf("Failed incrementing count for %d: %v", user.UserID, err)
-			}
-		}()
-		postWG.Wait()
+	var replyMsgID int64
+	var sendErr error
+	var photoBytes []byte
+	var photoCT string
+	var hasPhoto bool
 
-		if imgURL != "" {
-			if photoBytes, ct, ok := s.images.Download(ctx, imgURL); ok {
-				if err := s.tg.EditMessageMediaPhoto(ctx, msg.Chat.ID, replyMsgID, photoBytes, ct, safeAnswer); err != nil {
-					log.Printf("Failed attaching image for '%s' from %s: %v", word, imgURL, err)
-				}
-			}
+	var postWG sync.WaitGroup
+	postWG.Add(2)
+	go func() {
+		defer postWG.Done()
+		replyMsgID, sendErr = s.tg.SendMessage(ctx, msg.Chat.ID, safeAnswer, msg.MessageID)
+	}()
+	go func() {
+		defer postWG.Done()
+		if err := s.users.IncrementRequestCount(ctx, user.UserID, 1); err != nil {
+			log.Printf("Failed incrementing count for %d: %v", user.UserID, err)
 		}
+	}()
+	if wantPhoto {
+		postWG.Add(1)
+		go func() {
+			defer postWG.Done()
+			photoBytes, photoCT, hasPhoto = s.images.FetchImage(ctx, res.ImageQuery)
+		}()
+	}
+	postWG.Wait()
+
+	if sendErr != nil {
+		log.Printf("Failed sending reply for '%s': %v", word, sendErr)
 		return
 	}
-
-	if err := s.users.IncrementRequestCount(ctx, user.UserID, 1); err != nil {
-		log.Printf("Failed incrementing count for %d: %v", user.UserID, err)
+	if hasPhoto && replyMsgID != 0 {
+		if err := s.tg.EditMessageMediaPhoto(ctx, msg.Chat.ID, replyMsgID, photoBytes, photoCT, safeAnswer); err != nil {
+			log.Printf("Failed attaching image for '%s' (query=%q): %v", word, res.ImageQuery, err)
+		}
 	}
 }
 
@@ -569,8 +605,4 @@ func sameDayBefore(updatedAt, messageDate time.Time) bool {
 	uy, um, ud := u.Date()
 	my, mm, md := m.Date()
 	return time.Date(uy, um, ud, 0, 0, 0, 0, time.UTC).Before(time.Date(my, mm, md, 0, 0, 0, 0, time.UTC))
-}
-
-func wgDone(wg *sync.WaitGroup) {
-	wg.Done()
 }

@@ -143,6 +143,26 @@ func (c *Client) callJSON(ctx context.Context, method string, payload any) (json
 	return decoded.Result, nil
 }
 
+func (c *Client) SendChatAction(ctx context.Context, chatID int64, action string) error {
+	_, err := c.callJSON(ctx, "sendChatAction", map[string]any{
+		"chat_id": chatID,
+		"action":  action,
+	})
+	return err
+}
+
+func (c *Client) SendMessageDraft(ctx context.Context, chatID, draftID int64, text string) error {
+	if draftID == 0 {
+		draftID = 1
+	}
+	_, err := c.callJSON(ctx, "sendMessageDraft", map[string]any{
+		"chat_id":  chatID,
+		"draft_id": draftID,
+		"text":     text,
+	})
+	return err
+}
+
 func (c *Client) SendMessage(ctx context.Context, chatID int64, text string, replyToMessageID int64) (int64, error) {
 	payload := map[string]any{
 		"chat_id":    chatID,

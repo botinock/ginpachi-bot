@@ -29,16 +29,19 @@ func NewProvider(apiKey, cx string, httpClient *http.Client) *Provider {
 	return &Provider{apiKey: apiKey, cx: cx, httpClient: httpClient}
 }
 
-func (p *Provider) Lookup(ctx context.Context, word string) string {
-	if p.apiKey == "" || p.cx == "" {
-		return ""
+// LookupCandidates returns up to 3 candidate image URLs for a clean Japanese visual query.
+func (p *Provider) LookupCandidates(ctx context.Context, query string) []string {
+	query = strings.TrimSpace(query)
+	if p.apiKey == "" || p.cx == "" || query == "" {
+		return nil
 	}
 	q := url.Values{
-		"q":          {word + "とは"},
+		"q":          {query},
 		"cx":         {p.cx},
 		"key":        {p.apiKey},
 		"searchType": {"image"},
-		"num":        {"1"},
+		"num":        {"3"},
+		"safe":       {"active"},
 		"lr":         {"lang_ja"},
 		"hl":         {"ja"},
 		"gl":         {"jp"},
@@ -46,32 +49,53 @@ func (p *Provider) Lookup(ctx context.Context, word string) string {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://customsearch.googleapis.com/customsearch/v1?"+q.Encode(), nil)
 	if err != nil {
-		return ""
+		return nil
 	}
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		log.Printf("Network error fetching image for '%s': %v", word, err)
-		return ""
+		log.Printf("Network error fetching image for '%s': %v", query, err)
+		return nil
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		log.Printf("Image search HTTP %d for '%s'", resp.StatusCode, word)
-		return ""
+		log.Printf("Image search HTTP %d for '%s'", resp.StatusCode, query)
+		return nil
 	}
 	var data struct {
 		Items []struct {
 			Link string `json:"link"`
+			Mime string `json:"mime"`
 		} `json:"items"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-		log.Printf("Failed decoding image search for '%s': %v", word, err)
-		return ""
+		log.Printf("Failed decoding image search for '%s': %v", query, err)
+		return nil
 	}
-	if len(data.Items) == 0 {
-		return ""
+
+	urls := make([]string, 0, len(data.Items))
+	for _, item := range data.Items {
+		link := strings.TrimSpace(item.Link)
+		if link == "" {
+			continue
+		}
+		lowerLink := strings.ToLower(link)
+		if strings.Contains(strings.ToLower(item.Mime), "svg") || strings.HasSuffix(lowerLink, ".svg") {
+			continue
+		}
+		urls = append(urls, link)
 	}
-	return data.Items[0].Link
+	return urls
+}
+
+// FetchImage searches for up to 3 candidates and downloads the first working photo.
+func (p *Provider) FetchImage(ctx context.Context, query string) ([]byte, string, bool) {
+	for _, u := range p.LookupCandidates(ctx, query) {
+		if data, ct, ok := p.Download(ctx, u); ok {
+			return data, ct, true
+		}
+	}
+	return nil, "", false
 }
 
 func (p *Provider) Download(ctx context.Context, imageURL string) ([]byte, string, bool) {
@@ -93,18 +117,23 @@ func (p *Provider) Download(ctx context.Context, imageURL string) ([]byte, strin
 		return nil, "", false
 	}
 
+	ct := resp.Header.Get("Content-Type")
+	if semi := strings.IndexByte(ct, ';'); semi != -1 {
+		ct = ct[:semi]
+	}
+	ct = strings.TrimSpace(strings.ToLower(ct))
+	if ct != "" && (!strings.HasPrefix(ct, "image/") || strings.Contains(ct, "svg")) {
+		log.Printf("Skipping image '%s': unsupported content-type %q", imageURL, ct)
+		return nil, "", false
+	}
+	if ct == "" {
+		ct = "image/jpeg"
+	}
+
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageBytes+1))
 	if err != nil || len(data) == 0 || len(data) > maxImageBytes {
 		log.Printf("Skipping image '%s': invalid size (%d bytes, err=%v)", imageURL, len(data), err)
 		return nil, "", false
 	}
-
-	ct := resp.Header.Get("Content-Type")
-	if semi := strings.IndexByte(ct, ';'); semi != -1 {
-		ct = ct[:semi]
-	}
-	if ct == "" {
-		ct = "image/jpeg"
-	}
-	return data, strings.TrimSpace(ct), true
+	return data, ct, true
 }
