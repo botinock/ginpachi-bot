@@ -23,9 +23,10 @@ uv run --env-file .env python src/main.py
 ## Перевірка коду
 
 ```bash
-uv run ruff check src
-uv run ruff format --check src
+uv run ruff check src tests
+uv run ruff format --check src tests
 uv run ty check src
+uv run pytest
 ```
 
 ## Змінні оточення

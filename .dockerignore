@@ -2,6 +2,7 @@
 .gitignore
 .venv
 .ruff_cache
+.pytest_cache
 .env
 .env.*
 __pycache__
@@ -9,5 +10,8 @@ __pycache__
 *.pyo
 *.ipynb
 run.sh
+tests
+AGENTS.md
+CLAUDE.md
 README.md
 LICENSE

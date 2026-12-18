@@ -15,14 +15,25 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
     "ruff>=0.17.8",
     "ty>=1.5.0",
 ]
 
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "live: live integration tests hitting external APIs (skipped by default)",
+]
+addopts = "-m 'not live'"
+
 [tool.ruff]
 target-version = "py313"
 line-length = 100
-src = ["src"]
+src = ["src", "tests"]
 extend-exclude = ["notebook.ipynb"]
 
 [tool.ruff.lint]
