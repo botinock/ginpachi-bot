@@ -5,13 +5,10 @@
 .pytest_cache
 .env
 .env.*
-__pycache__
-*.pyc
-*.pyo
 *.ipynb
 run.sh
-tests
 AGENTS.md
 CLAUDE.md
 README.md
 LICENSE
+*_test.go

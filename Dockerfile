@@ -1,30 +1,21 @@
-# Multi-stage build using uv for fast, deterministic builds and precompiled bytecode
-FROM python:3.13-slim AS builder
+# Multi-stage static Go build -> ~9 MB scratch container for minimum Cloud Run cold start
+FROM golang:1.27-alpine AS builder
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
+RUN apk add --no-cache ca-certificates
 
-ENV UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy \
-    UV_PYTHON_DOWNLOADS=0
+WORKDIR /src
 
-WORKDIR /app
+COPY go.mod ./
+COPY cmd ./cmd
+COPY internal ./internal
 
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
-
-COPY src ./src
-RUN /app/.venv/bin/python -m compileall -q /app/src
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -ldflags="-s -w" -o /out/ginpachi-bot ./cmd/bot
 
 
-FROM python:3.13-slim AS runtime
+FROM scratch AS runtime
 
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/app/src \
-    PATH="/app/.venv/bin:$PATH"
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=builder /out/ginpachi-bot /ginpachi-bot
 
-WORKDIR /app
-
-COPY --from=builder /app/.venv /app/.venv
-COPY --from=builder /app/src /app/src
-
-CMD ["python", "src/main.py"]
+ENTRYPOINT ["/ginpachi-bot"]

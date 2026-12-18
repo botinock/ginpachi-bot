@@ -1,6 +1,6 @@
-# ginpachi-bot
+# ginpachi-bot (v3 Go)
 
-Telegram-бот для пояснення японських слів українською (система Коваленка). Побудований повністю на чистому `aiohttp` + stdlib (прямі REST-запити до Telegram, Vertex AI, Firestore і GCE Metadata Server — без важких SDK у проді). Працює у webhook-режимі на Google Cloud Run.
+Telegram-бот для пояснення японських слів українською (система Коваленка). Написаний на чистому Go stdlib (**0 зовнішніх залежностей**: прямі REST-запити до Telegram, Vertex AI, Firestore, Custom Search і GCE Metadata Server) та зібраний у статичний `FROM scratch` контейнер для мінімального cold start на Google Cloud Run.
 
 ## Команди
 
@@ -9,24 +9,19 @@ Telegram-бот для пояснення японських слів украї
 - `/help` — довідка
 - Адмін-команди: `/setup` (оновити команди й вебхук), `/top_users`, `/top_users_today`, `/top_chats`, `/set_role`, `/send_mail`
 
-## Локальний запуск
+## Локальний запуск і перевірка
 
-Потрібні Python 3.13+ і [`uv`](https://docs.astral.sh/uv/):
+Потрібен Go 1.27+:
 
 ```bash
-uv sync
-uv run --env-file .env python src/main.py
+go vet ./...
+go test ./...
 ```
 
-Для локального запуску з `ngrok` вистав у `.env` змінну `SET_WEBHOOK_ON_STARTUP=true` та `GOOGLE_APPLICATION_CREDENTIALS=/path/to/key.json` (або `gcloud auth application-default login`).
-
-## Перевірка коду
+Запуск локально (потрібні env-змінні з `.env`, `SET_WEBHOOK_ON_STARTUP=true` для `ngrok` і `GOOGLE_APPLICATION_CREDENTIALS=/path/to/key.json` або `gcloud auth login`):
 
 ```bash
-uv run ruff check src tests
-uv run ruff format --check src tests
-uv run ty check src
-uv run pytest
+go run ./cmd/bot
 ```
 
 ## Змінні оточення
@@ -36,6 +31,7 @@ uv run pytest
 | `BOT_TOKEN` | Токен Telegram-бота |
 | `GOOGLE_GENAI_USE_VERTEXAI` | `true` для викликів Gemini через Vertex AI (postpay через GCP Billing) |
 | `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` | GCP-проєкт і локація для Vertex AI (`global`) |
+| `GEMINI_MODEL` | Модель Gemini (за замовчуванням `gemini-3-flash-preview`) |
 | `GEMINI_API_KEY` | Ключ Google AI Studio (тільки якщо не використовується Vertex AI) |
 | `ADMIN_ID` | Telegram ID адміністратора |
 | `HOST`, `PORT` | Хост і порт вебсервера (`0.0.0.0`, `8080`) |
@@ -48,4 +44,4 @@ uv run pytest
 
 ## Деплой (Cloud Run)
 
-Пуш у `master` автоматично збирає [`Dockerfile`](Dockerfile) через Cloud Build і деплоїть нову ревізію `ginpachi-bot` (`europe-west1`). Після деплою за потреби виклич `/setup` у боті, щоб оновити команди та `allowed_updates` вебхука.
+[`Dockerfile`](Dockerfile) збирає статичний бінарник (`CGO_ENABLED=0`) у `FROM scratch` (~8–9 MB). Пуш у `master` автоматично запускає Cloud Build і деплоїть нову ревізію `ginpachi-bot` (`europe-west1`).
