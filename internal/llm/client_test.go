@@ -42,12 +42,12 @@ func newTestClient(srv *httptest.Server) *Client {
 	}, staticToken("tok"), hc)
 }
 
-func TestExplainValidJSON(t *testing.T) {
+func TestExplainValidStructuredJSON(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer tok" {
 			t.Errorf("missing bearer token")
 		}
-		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"answer\":\"猫 [ねこ] – Кіт\",\"should_search_image\":true}"}]}}]}`))
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"is_japanese\":true,\"header\":\"猫 [ねこ] – кіт\",\"explanation\":\"Домашня тварина.\",\"examples\":[\"猫が好きです。 → Я люблю котів.\"],\"should_search_image\":true}"}]}}]}`))
 	}))
 	defer srv.Close()
 
@@ -55,8 +55,24 @@ func TestExplainValidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
-	if res.Answer != "猫 [ねこ] – Кіт" || !res.ShouldSearchImage {
-		t.Fatalf("unexpected response: %+v", res)
+	want := "猫 [ねこ] – кіт\n\nДомашня тварина.\n\n猫が好きです。 → Я люблю котів."
+	if res.Answer != want || !res.ShouldSearchImage {
+		t.Fatalf("unexpected response:\ngot:  %+v\nwant: %q", res, want)
+	}
+}
+
+func TestExplainNotJapanese(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"is_japanese\":false,\"header\":\"\",\"explanation\":\"\",\"examples\":[],\"should_search_image\":true}"}]}}]}`))
+	}))
+	defer srv.Close()
+
+	res, err := newTestClient(srv).Explain(context.Background(), "привіт")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if res.Answer != notJapaneseMessage || res.ShouldSearchImage {
+		t.Fatalf("unexpected non-japanese response: %+v", res)
 	}
 }
 
@@ -102,7 +118,7 @@ func TestExplainRetries503ThenSucceeds(t *testing.T) {
 			_, _ = w.Write([]byte(`{"error":{"code":503,"message":"unavailable"}}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"answer\":\"桜\",\"should_search_image\":true}"}]}}]}`))
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"is_japanese\":true,\"header\":\"桜 [さくら] – сакура\",\"explanation\":\"Вишня.\",\"examples\":[],\"should_search_image\":true}"}]}}]}`))
 	}))
 	defer srv.Close()
 
@@ -110,7 +126,7 @@ func TestExplainRetries503ThenSucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
-	if res.Answer != "桜" || !res.ShouldSearchImage || calls.Load() != 2 {
+	if res.Answer != "桜 [さくら] – сакура\n\nВишня." || !res.ShouldSearchImage || calls.Load() != 2 {
 		t.Fatalf("unexpected result=%+v calls=%d", res, calls.Load())
 	}
 }

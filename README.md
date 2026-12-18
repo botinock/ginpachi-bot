@@ -31,7 +31,7 @@ go run ./cmd/bot
 | `BOT_TOKEN` | Токен Telegram-бота |
 | `GOOGLE_GENAI_USE_VERTEXAI` | `true` для викликів Gemini через Vertex AI (postpay через GCP Billing) |
 | `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` | GCP-проєкт і локація для Vertex AI (`global`) |
-| `GEMINI_MODEL` | Модель Gemini (за замовчуванням `gemini-3-flash-preview`) |
+| `GEMINI_MODEL` | Модель Gemini (за замовчуванням `gemini-helium`) |
 | `GEMINI_API_KEY` | Ключ Google AI Studio (тільки якщо не використовується Vertex AI) |
 | `ADMIN_ID` | Telegram ID адміністратора |
 | `HOST`, `PORT` | Хост і порт вебсервера (`0.0.0.0`, `8080`) |
