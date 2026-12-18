@@ -1,13 +1,19 @@
+import gc
 import logging
 import sys
 from os import getenv
 
-from aiogram import Bot, Dispatcher
-from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
-from aiohttp import web
+# Pause cyclic GC while importing aiogram's large Pydantic model tree to speed up cold start.
+gc.disable()
+try:
+    from aiogram import Bot, Dispatcher
+    from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+    from aiohttp import web
 
-from bot.bot import bot as telegram_bot
-from bot.bot import configure_webhook, image_provider, router, set_commands
+    from bot.bot import bot as telegram_bot
+    from bot.bot import close_resources, configure_webhook, router, set_commands
+finally:
+    gc.enable()
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +45,7 @@ async def on_startup(bot: Bot) -> None:
 
 
 async def on_shutdown(bot: Bot) -> None:
-    await image_provider.close()
+    await close_resources()
     if NOTIFY_ADMIN_ON_LIFECYCLE and ADMIN_ID:
         await bot.send_message(ADMIN_ID, "Bot stopped!")
 

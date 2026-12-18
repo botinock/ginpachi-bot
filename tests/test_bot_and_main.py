@@ -4,7 +4,7 @@ import sys
 from datetime import UTC, datetime
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 from aiogram.filters import CommandObject
@@ -23,21 +23,20 @@ def loaded_bot_modules(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Mod
     monkeypatch.setenv("WEBHOOK_PATH", "/webhook")
     monkeypatch.setenv("WEBHOOK_SECRET_TOKEN", "secret")
 
-    import google.genai as genai_mod
-
-    monkeypatch.setattr(genai_mod, "Client", lambda: SimpleNamespace(aio=MagicMock()))
-
-    import db.client as db_client_mod
-
-    fake_db = MagicMock()
-    monkeypatch.setattr(db_client_mod, "get_db_client", lambda: fake_db)
-
     for mod_name in ("main", "bot.bot", "bot.filters"):
         sys.modules.pop(mod_name, None)
 
     bot_mod = importlib.import_module("bot.bot")
     main_mod = importlib.import_module("main")
     return bot_mod, main_mod
+
+
+def test_import_main_does_not_initialize_heavy_clients(
+    loaded_bot_modules: tuple[ModuleType, ModuleType],
+) -> None:
+    bot_mod, _ = loaded_bot_modules
+    assert bot_mod._llm_client is None
+    assert bot_mod._db_client is None
 
 
 def test_main_startup_and_shutdown_use_aiogram_bot_param(
@@ -83,7 +82,7 @@ async def test_explain_handler_handles_402_and_notifies_admin(
     monkeypatch.setattr(bot_mod, "update_chat", AsyncMock())
     monkeypatch.setattr(
         bot_mod,
-        "write_answer",
+        "_explain_word",
         AsyncMock(side_effect=ClientError(402, {"error": {"code": 402, "message": "depleted"}})),
     )
     notify = AsyncMock()
@@ -111,14 +110,14 @@ async def test_explain_handler_escapes_html_and_skips_none_image(
 ) -> None:
     bot_mod, _ = loaded_bot_modules
     user = User(user_id=42, username="tester")
+    fake_user_repo = SimpleNamespace(increment_request_count=AsyncMock())
     monkeypatch.setattr(bot_mod, "update_user", AsyncMock(return_value=user))
     monkeypatch.setattr(bot_mod, "update_chat", AsyncMock())
-    monkeypatch.setattr(bot_mod, "write_answer", AsyncMock(return_value=("A < B & C", True)))
+    monkeypatch.setattr(bot_mod, "_explain_word", AsyncMock(return_value=("A < B & C", True)))
+    monkeypatch.setattr(bot_mod, "get_user_repository", lambda: fake_user_repo)
     monkeypatch.setattr(bot_mod.image_provider, "lookup_image", AsyncMock(return_value=None))
     create_photo = AsyncMock()
     monkeypatch.setattr(bot_mod.image_provider, "create_input_media_photo", create_photo)
-    inc = AsyncMock()
-    monkeypatch.setattr(bot_mod.user_repository, "increment_request_count", inc)
 
     reply_msg = SimpleNamespace(edit_media=AsyncMock())
     msg = SimpleNamespace(
@@ -134,4 +133,4 @@ async def test_explain_handler_escapes_html_and_skips_none_image(
     msg.reply.assert_awaited_once_with("A &lt; B &amp; C")
     create_photo.assert_not_awaited()
     reply_msg.edit_media.assert_not_awaited()
-    inc.assert_awaited_once_with(42)
+    fake_user_repo.increment_request_count.assert_awaited_once_with(42)
